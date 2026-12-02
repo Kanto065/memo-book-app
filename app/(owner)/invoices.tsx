@@ -28,7 +28,9 @@ import { getFromCache, formatSavedAt } from '../../src/api/cache';
 import { useNetwork } from '../../src/utils/useNetwork';
 import {
   shareReceiptPdf,
+  shareMultipleReceiptsPdf,
   printReceipt,
+  printMultipleReceipts,
   printViaBluetoothPos,
   PaperSize,
   ReceiptData,
@@ -38,6 +40,7 @@ import {
   getSavedPrinterDetails,
   setActivePrinter,
   getSavedPaperSize,
+  setSavedPaperSize,
   PrinterDevice,
 } from '../../src/utils/bluetoothPrinter';
 
@@ -83,6 +86,7 @@ interface Invoice {
   grandTotal: number;
   notes?: string;
   status: 'draft' | 'issued' | 'paid' | 'printed' | 'void';
+  invoiceDate?: string;
   createdAt: string;
 }
 
@@ -97,6 +101,12 @@ interface ShopDetails {
   socialLinks?: {
     facebook?: string;
     instagram?: string;
+  };
+  receiptConfig?: {
+    headerText?: string;
+    footerText?: string;
+    showLogo?: boolean;
+    accentColor?: string;
   };
 }
 
@@ -134,9 +144,14 @@ export default function InvoicesScreen() {
   const [submittingInvoice, setSubmittingInvoice] = useState(false);
 
   // ── History States ────────────────────────────────────────────────────────
+  const PAGE_SIZE = 20;
   const [invoices, setInvoices] = useState<Invoice[]>([]);
   const [loadingHistory, setLoadingHistory] = useState(false);
+  const [loadingMoreHistory, setLoadingMoreHistory] = useState(false);
   const [refreshingHistory, setRefreshingHistory] = useState(false);
+  const [historyPage, setHistoryPage] = useState(1);
+  const [historyTotal, setHistoryTotal] = useState(0);
+  const [hasMoreHistory, setHasMoreHistory] = useState(false);
   const [lastUpdated, setLastUpdated] = useState('');
   const [historySearch, setHistorySearch] = useState('');
   const [statusFilter, setStatusFilter] = useState<string>('all');
@@ -153,10 +168,23 @@ export default function InvoicesScreen() {
   // ── Printing State ────────────────────────────────────────────────────────
   const [isPrinting, setIsPrinting] = useState(false);
   const [printStatus, setPrintStatus] = useState('Printing receipt...');
+  const [savedPrinterName, setSavedPrinterName] = useState<string | null>(null);
+  const [printOptionsTarget, setPrintOptionsTarget] = useState<
+    { mode: 'single'; invoice: Invoice } | { mode: 'batch'; invoices: Invoice[] } | null
+  >(null);
 
-  // Load shop & plan on mount
+  // Load shop, plan & saved printer settings on mount
   useEffect(() => {
     (async () => {
+      try {
+        const [savedSize, savedPrinter] = await Promise.all([
+          getSavedPaperSize(),
+          getSavedPrinterDetails(),
+        ]);
+        setPaperSize(savedSize);
+        if (savedPrinter?.name) setSavedPrinterName(savedPrinter.name);
+      } catch {}
+
       try {
         const shopRes: any = await authedGet('/shop');
         const userShops = shopRes?.ownedShops || [];
@@ -178,6 +206,7 @@ export default function InvoicesScreen() {
 
   // Concurrency guard refs to prevent infinite loop or duplicate requests
   const isFetchingHistoryRef = useRef(false);
+  const isFetchingMoreRef = useRef(false);
   const isFetchingProductsRef = useRef(false);
 
   // Load products for shop
@@ -220,40 +249,74 @@ export default function InvoicesScreen() {
 
   // Load invoices history
   const loadHistory = useCallback(
-    async (force = false) => {
+    async (force = false, targetPage = 1) => {
       const shopId = shop?._id;
-      if (!shopId || (!force && isFetchingHistoryRef.current)) return;
-      isFetchingHistoryRef.current = true;
-      setLoadingHistory(true);
+      if (!shopId) return;
+
+      const isLoadMore = targetPage > 1;
+      if (isLoadMore) {
+        if (isFetchingHistoryRef.current || isFetchingMoreRef.current) return;
+        isFetchingMoreRef.current = true;
+        setLoadingMoreHistory(true);
+      } else {
+        if (!force && isFetchingHistoryRef.current) return;
+        isFetchingHistoryRef.current = true;
+        setLoadingHistory(true);
+      }
+
       try {
-        const endpoint = `/invoice/shop/${shopId}`;
+        const statusParam = statusFilter !== 'all' ? `&status=${encodeURIComponent(statusFilter)}` : '';
+        const endpoint = `/invoice/shop/${shopId}?page=${targetPage}&limit=${PAGE_SIZE}${statusParam}`;
         const res: any = await authedGet(endpoint);
-        const list = res?.invoices || [];
-        setInvoices(list);
+        const list: Invoice[] = res?.invoices || [];
+        const total = typeof res?.total === 'number' ? res.total : list.length;
 
-        // Check cache metadata
-        const cached = await getFromCache(endpoint);
-        if (cached?.savedAt) {
-          setLastUpdated(formatSavedAt(cached.savedAt));
-        }
+        setHistoryPage(targetPage);
+        setHistoryTotal(total);
+        setHasMoreHistory(targetPage * PAGE_SIZE < total && list.length > 0);
 
-        // Load stats
-        try {
-          const statsRes: any = await authedGet(`/invoice/shop/${shopId}/stats`);
-          if (statsRes?.stats) {
-            setStats(statsRes.stats);
+        if (isLoadMore) {
+          setInvoices((prev) => {
+            const existingIds = new Set(prev.map((i) => i._id));
+            return [...prev, ...list.filter((i) => !existingIds.has(i._id))];
+          });
+        } else {
+          setInvoices(list);
+
+          // Check cache metadata
+          const cached = await getFromCache(endpoint);
+          if (cached?.savedAt) {
+            setLastUpdated(formatSavedAt(cached.savedAt));
           }
-        } catch {}
+
+          // Load stats
+          try {
+            const statsRes: any = await authedGet(`/invoice/shop/${shopId}/stats`);
+            if (statsRes?.stats) {
+              setStats(statsRes.stats);
+            }
+          } catch {}
+        }
       } catch (err: any) {
         showToast(err.message ?? 'Failed to load invoices', 'error');
       } finally {
-        setLoadingHistory(false);
-        setRefreshingHistory(false);
-        isFetchingHistoryRef.current = false;
+        if (isLoadMore) {
+          setLoadingMoreHistory(false);
+          isFetchingMoreRef.current = false;
+        } else {
+          setLoadingHistory(false);
+          setRefreshingHistory(false);
+          isFetchingHistoryRef.current = false;
+        }
       }
     },
-    [shop?._id, showToast]
+    [shop?._id, statusFilter, showToast]
   );
+
+  const loadMoreHistory = useCallback(() => {
+    if (!hasMoreHistory || loadingHistory || loadingMoreHistory) return;
+    loadHistory(false, historyPage + 1);
+  }, [hasMoreHistory, loadingHistory, loadingMoreHistory, historyPage, loadHistory]);
 
   useEffect(() => {
     if (activeTab === 'history' && shop?._id) {
@@ -355,6 +418,16 @@ export default function InvoicesScreen() {
         };
       });
 
+      let finalDateStr: string | undefined = invoiceDate;
+      if (invoiceDate) {
+        const [y, m, d] = invoiceDate.split('-').map(Number);
+        if (!Number.isNaN(y) && !Number.isNaN(m) && !Number.isNaN(d)) {
+          const now = new Date();
+          now.setFullYear(y, m - 1, d);
+          finalDateStr = now.toISOString();
+        }
+      }
+
       const payload = {
         customerName: customerName.trim() || undefined,
         customerPhone: customerPhone.trim() || undefined,
@@ -368,7 +441,7 @@ export default function InvoicesScreen() {
         advanceAmount: numAdvance,
         notes: notes.trim() || undefined,
         status: triggerPrint ? 'printed' : 'issued',
-        date: invoiceDate,
+        date: finalDateStr,
       };
 
       const res: any = await authedPost('/invoice', `/shop/${shop._id}`, payload);
@@ -391,16 +464,25 @@ export default function InvoicesScreen() {
     }
   }
 
+  function formatInvoiceDate(inv: Invoice): string {
+    return new Date(inv.invoiceDate || inv.createdAt).toLocaleDateString('en-GB', {
+      day: '2-digit',
+      month: 'short',
+      year: 'numeric',
+    });
+  }
+
   function buildReceiptData(inv: Invoice): ReceiptData {
     return {
       shopName: shop?.name || 'Memo Book',
-      shopAddress: shop?.address?.address_line1 || 'Dhaka, Bangladesh',
+      shopAddress: shop?.address?.address_line1 || '',
       shopPhone: shop?.contactNumber || '',
-      fbLink: shop?.socialLinks?.facebook,
-      igLink: shop?.socialLinks?.instagram,
+      fbLink: shop?.socialLinks?.facebook || '',
+      igLink: shop?.socialLinks?.instagram || '',
+      footerText: shop?.receiptConfig?.footerText || 'Thank you for your purchase!',
       invoiceNumber: inv.invoiceNumber,
-      date: new Date(inv.createdAt).toLocaleDateString(),
-      customerName: inv.customerName,
+      date: formatInvoiceDate(inv),
+      customerName: inv.customerName || 'Walk-in Customer',
       customerPhone: inv.customerPhone,
       customerEmail: inv.customerEmail,
       customerAddress: inv.customerAddress,
@@ -419,23 +501,32 @@ export default function InvoicesScreen() {
     };
   }
 
+  async function markInvoicesAsPrinted(targetInvoices: Invoice[]) {
+    if (!isOnline || !shop?._id) return;
+    const toMark = targetInvoices.filter((inv) => inv.status !== 'printed');
+    if (toMark.length === 0) return;
+
+    const idSet = new Set(toMark.map((i) => i._id));
+    setInvoices((prev) =>
+      prev.map((i) => (idSet.has(i._id) ? { ...i, status: 'printed' } : i))
+    );
+    setPreviewInvoice((prev) =>
+      prev && idSet.has(prev._id) ? { ...prev, status: 'printed' } : prev
+    );
+
+    await Promise.all(
+      toMark.map((inv) =>
+        authedPatch('/invoice', `/shop/${shop._id}/${inv._id}`, { status: 'printed' }).catch(() => {})
+      )
+    );
+  }
+
   async function handlePrintOrShare(
     inv: Invoice,
     action: 'bluetooth' | 'system' | 'share',
     size: PaperSize = paperSize,
     targetPrinterAddress?: string
   ) {
-    // Check Free Plan limit
-    const exportPdfAllowed = userPlan?.features?.exportPdf !== false;
-    if (userPlan?.name?.toLowerCase().includes('free') && !exportPdfAllowed) {
-      Alert.alert(
-        'Upgrade Required',
-        'PDF Export and Thermal Printing is locked on the Free Plan. Please upgrade your subscription from the Buy Plan tab.',
-        [{ text: 'OK' }]
-      );
-      return;
-    }
-
     setIsPrinting(true);
     setPrintStatus(
       action === 'bluetooth'
@@ -447,22 +538,23 @@ export default function InvoicesScreen() {
 
     try {
       const data = buildReceiptData(inv);
+      let completed = true;
+
       if (action === 'bluetooth') {
-        await printViaBluetoothPos(data, size, (status) => setPrintStatus(status), targetPrinterAddress);
+        completed = await printViaBluetoothPos(
+          data,
+          size,
+          (status) => setPrintStatus(status),
+          targetPrinterAddress
+        );
       } else if (action === 'system') {
         await printReceipt(data, size);
       } else {
         await shareReceiptPdf(data, size);
       }
 
-      // Mark as printed if not already
-      if (inv.status !== 'printed' && isOnline && shop?._id) {
-        try {
-          await authedPatch('/invoice', `/shop/${shop._id}/${inv._id}`, { status: 'printed' });
-          setInvoices((prev) =>
-            prev.map((i) => (i._id === inv._id ? { ...i, status: 'printed' } : i))
-          );
-        } catch {}
+      if (completed && action !== 'share') {
+        await markInvoicesAsPrinted([inv]);
       }
     } catch (err: any) {
       showToast(err.message ?? 'Failed to print/export receipt', 'error');
@@ -476,8 +568,16 @@ export default function InvoicesScreen() {
     await handlePrintOrShare(inv, 'bluetooth', savedSize);
   }
 
-  function promptPrintOptions(inv: Invoice) {
-    directPrintInvoice(inv);
+  async function promptPrintOptions(inv: Invoice) {
+    try {
+      const [savedSize, savedPrinter] = await Promise.all([
+        getSavedPaperSize(),
+        getSavedPrinterDetails(),
+      ]);
+      setPaperSize(savedSize);
+      setSavedPrinterName(savedPrinter?.name || null);
+    } catch {}
+    setPrintOptionsTarget({ mode: 'single', invoice: inv });
   }
 
   function toggleInvoiceSelection(invId: string) {
@@ -499,50 +599,70 @@ export default function InvoicesScreen() {
       showToast('No invoices selected to print', 'info');
       return;
     }
-
-    const exportPdfAllowed = userPlan?.features?.exportPdf !== false;
-    if (userPlan?.name?.toLowerCase().includes('free') && !exportPdfAllowed) {
-      Alert.alert(
-        'Upgrade Required',
-        'PDF Export and Thermal Printing is locked on the Free Plan. Please upgrade your subscription from the Buy Plan tab.',
-        [{ text: 'OK' }]
-      );
-      return;
-    }
-
     const selectedInvoices = invoices.filter((i) => selectedInvoiceIds.includes(i._id));
-    const savedSize = await getSavedPaperSize();
+    try {
+      const [savedSize, savedPrinter] = await Promise.all([
+        getSavedPaperSize(),
+        getSavedPrinterDetails(),
+      ]);
+      setPaperSize(savedSize);
+      setSavedPrinterName(savedPrinter?.name || null);
+    } catch {}
+    setPrintOptionsTarget({ mode: 'batch', invoices: selectedInvoices });
+  }
+
+  async function executeBatchPrint(
+    selectedInvoices: Invoice[],
+    action: 'bluetooth' | 'system' | 'share',
+    size: PaperSize = paperSize
+  ) {
+    if (selectedInvoices.length === 0) return;
 
     setIsPrinting(true);
     let printedCount = 0;
 
     try {
-      for (let i = 0; i < selectedInvoices.length; i++) {
-        const inv = selectedInvoices[i];
-        setPrintStatus(`Printing receipt ${i + 1} of ${selectedInvoices.length} (#${inv.invoiceNumber})...`);
+      if (action === 'bluetooth') {
+        for (let i = 0; i < selectedInvoices.length; i++) {
+          const inv = selectedInvoices[i];
+          setPrintStatus(
+            `Printing receipt ${i + 1} of ${selectedInvoices.length} (#${inv.invoiceNumber})...`
+          );
 
-        const data = buildReceiptData(inv);
-        await printViaBluetoothPos(data, savedSize, (status) =>
-          setPrintStatus(`(${i + 1}/${selectedInvoices.length}) ${status}`)
-        );
-        printedCount++;
-
-        // Mark as printed
-        if (inv.status !== 'printed' && isOnline && shop?._id) {
-          try {
-            await authedPatch('/invoice', `/shop/${shop._id}/${inv._id}`, { status: 'printed' });
-            setInvoices((prev) =>
-              prev.map((it) => (it._id === inv._id ? { ...it, status: 'printed' } : it))
-            );
-          } catch {}
+          const data = buildReceiptData(inv);
+          const ok = await printViaBluetoothPos(data, size, (status) =>
+            setPrintStatus(`(${i + 1}/${selectedInvoices.length}) ${status}`)
+          );
+          if (!ok) {
+            throw new Error('Bluetooth printing was cancelled or failed');
+          }
+          printedCount++;
+          await markInvoicesAsPrinted([inv]);
         }
+        showToast(`Successfully printed ${printedCount} receipts!`, 'success');
+      } else if (action === 'system') {
+        setPrintStatus(`Preparing ${selectedInvoices.length} receipts for System Print...`);
+        const dataList = selectedInvoices.map(buildReceiptData);
+        await printMultipleReceipts(dataList, size);
+        await markInvoicesAsPrinted(selectedInvoices);
+        showToast(`Sent ${selectedInvoices.length} receipts to printer!`, 'success');
+      } else {
+        setPrintStatus(`Generating PDF for ${selectedInvoices.length} receipts...`);
+        const dataList = selectedInvoices.map(buildReceiptData);
+        await shareMultipleReceiptsPdf(dataList, size);
       }
 
-      showToast(`Successfully printed ${printedCount} receipts!`, 'success');
       setIsSelectionMode(false);
       setSelectedInvoiceIds([]);
     } catch (err: any) {
-      showToast(`Batch print stopped at ${printedCount}/${selectedInvoices.length}: ${err.message}`, 'error');
+      if (action === 'bluetooth') {
+        showToast(
+          `Batch print stopped at ${printedCount}/${selectedInvoices.length}: ${err.message}`,
+          'error'
+        );
+      } else {
+        showToast(err.message ?? 'Batch print/export failed', 'error');
+      }
     } finally {
       setIsPrinting(false);
     }
@@ -585,6 +705,7 @@ export default function InvoicesScreen() {
               await authedDelete('/invoice', `/shop/${shop._id}/${inv._id}`);
               showToast('Invoice deleted', 'success');
               setInvoices((prev) => prev.filter((i) => i._id !== inv._id));
+              setHistoryTotal((prev) => Math.max(0, prev - 1));
             } catch (err: any) {
               showToast(err.message ?? 'Failed to delete invoice', 'error');
             }
@@ -656,7 +777,7 @@ export default function InvoicesScreen() {
           <Text
             style={[styles.tabButtonText, activeTab === 'history' && styles.tabButtonTextActive]}
           >
-            Invoice History ({invoices.length})
+            Invoice History ({stats.total || historyTotal || invoices.length})
           </Text>
         </TouchableOpacity>
       </View>
@@ -945,13 +1066,20 @@ export default function InvoicesScreen() {
         /* ──────────────────────────────────────────────────────────────────────── */
         <ScrollView
           contentContainerStyle={styles.scrollContent}
+          scrollEventThrottle={400}
+          onScroll={({ nativeEvent }) => {
+            const { layoutMeasurement, contentOffset, contentSize } = nativeEvent;
+            if (layoutMeasurement.height + contentOffset.y >= contentSize.height - 200) {
+              loadMoreHistory();
+            }
+          }}
           refreshControl={
             <RefreshControl
               refreshing={refreshingHistory}
               onRefresh={() => {
                 if (isOnline) {
                   setRefreshingHistory(true);
-                  loadHistory(true);
+                  loadHistory(true, 1);
                 } else {
                   showToast('Pull-to-refresh disabled while offline', 'info');
                 }
@@ -1229,6 +1357,27 @@ export default function InvoicesScreen() {
               );
             })
           )}
+
+          {!loadingHistory && invoices.length > 0 && (hasMoreHistory || historyTotal > invoices.length) ? (
+            <View style={styles.paginationFooter}>
+              <Text style={styles.paginationInfo}>
+                Showing {invoices.length} of {historyTotal} invoices
+              </Text>
+              {hasMoreHistory ? (
+                loadingMoreHistory ? (
+                  <ActivityIndicator size="small" color={colors.dsPrimary} style={{ marginTop: 8 }} />
+                ) : (
+                  <TouchableOpacity
+                    style={styles.loadMoreBtn}
+                    onPress={loadMoreHistory}
+                    activeOpacity={0.8}
+                  >
+                    <Text style={styles.loadMoreBtnText}>Load More</Text>
+                  </TouchableOpacity>
+                )
+              ) : null}
+            </View>
+          ) : null}
         </ScrollView>
       )}
 
@@ -1255,7 +1404,10 @@ export default function InvoicesScreen() {
               <Text style={styles.paperSelectorLabel}>Roll Size:</Text>
               <TouchableOpacity
                 style={[styles.paperChip, paperSize === '58mm' && styles.paperChipActive]}
-                onPress={() => setPaperSize('58mm')}
+                onPress={() => {
+                  setPaperSize('58mm');
+                  setSavedPaperSize('58mm').catch(() => {});
+                }}
               >
                 <Text
                   style={[
@@ -1268,7 +1420,10 @@ export default function InvoicesScreen() {
               </TouchableOpacity>
               <TouchableOpacity
                 style={[styles.paperChip, paperSize === '80mm' && styles.paperChipActive]}
-                onPress={() => setPaperSize('80mm')}
+                onPress={() => {
+                  setPaperSize('80mm');
+                  setSavedPaperSize('80mm').catch(() => {});
+                }}
               >
                 <Text
                   style={[
@@ -1311,31 +1466,27 @@ export default function InvoicesScreen() {
                       Invoice: {previewInvoice.invoiceNumber}
                     </Text>
                     <Text style={styles.posMetaText}>
-                      Date: {new Date(previewInvoice.createdAt).toLocaleDateString()}
+                      Date: {formatInvoiceDate(previewInvoice)}
                     </Text>
                   </View>
 
                   {/* Customer details */}
-                  {previewInvoice.customerName || previewInvoice.customerPhone ? (
-                    <View style={styles.posCustomer}>
-                      <Text style={styles.posBilledLabel}>BILLED TO</Text>
-                      {previewInvoice.customerName ? (
-                        <Text style={styles.posCustomerText}>
-                          Name: {previewInvoice.customerName}
-                        </Text>
-                      ) : null}
-                      {previewInvoice.customerPhone ? (
-                        <Text style={styles.posCustomerText}>
-                          Phone: {previewInvoice.customerPhone}
-                        </Text>
-                      ) : null}
-                      {previewInvoice.customerAddress ? (
-                        <Text style={styles.posCustomerText}>
-                          Address: {previewInvoice.customerAddress}
-                        </Text>
-                      ) : null}
-                    </View>
-                  ) : null}
+                  <View style={styles.posCustomer}>
+                    <Text style={styles.posBilledLabel}>BILLED TO</Text>
+                    <Text style={styles.posCustomerText}>
+                      Name: {previewInvoice.customerName || 'Walk-in Customer'}
+                    </Text>
+                    {previewInvoice.customerPhone ? (
+                      <Text style={styles.posCustomerText}>
+                        Phone: {previewInvoice.customerPhone}
+                      </Text>
+                    ) : null}
+                    {previewInvoice.customerAddress ? (
+                      <Text style={styles.posCustomerText}>
+                        Address: {previewInvoice.customerAddress}
+                      </Text>
+                    ) : null}
+                  </View>
 
                   {/* Items list */}
                   <View style={styles.posItemsHeader}>
@@ -1389,13 +1540,13 @@ export default function InvoicesScreen() {
                       </View>
                     ) : null}
 
-                    {previewInvoice.deliveryCharge ? (
+                    {previewInvoice.deliveryCharge || previewInvoice.isDeliveryPaid ? (
                       <View style={styles.posRow}>
                         <Text style={styles.posRowLabel}>Delivery Charge</Text>
                         <Text style={styles.posRowVal}>
                           {previewInvoice.isDeliveryPaid
                             ? 'PAID'
-                            : `+৳${previewInvoice.deliveryCharge.toFixed(2)}`}
+                            : `+৳${(previewInvoice.deliveryCharge ?? 0).toFixed(2)}`}
                         </Text>
                       </View>
                     ) : null}
@@ -1421,7 +1572,15 @@ export default function InvoicesScreen() {
                     <Text style={styles.posNote}>Note: {previewInvoice.notes}</Text>
                   ) : null}
 
-                  <Text style={styles.posFooter}>Thank you for your purchase!</Text>
+                  <Text style={styles.posFooter}>
+                    {shop?.receiptConfig?.footerText || 'Thank you for your purchase!'}
+                  </Text>
+                  {shop?.socialLinks?.facebook ? (
+                    <Text style={styles.posFooter}>FB: {shop.socialLinks.facebook}</Text>
+                  ) : null}
+                  {shop?.socialLinks?.instagram ? (
+                    <Text style={styles.posFooter}>IG: {shop.socialLinks.instagram}</Text>
+                  ) : null}
                 </View>
               </ScrollView>
             )}
@@ -1433,7 +1592,7 @@ export default function InvoicesScreen() {
                 leftIcon="bluetooth-outline"
                 style={{ flex: 1.3 }}
                 onPress={() =>
-                  previewInvoice && directPrintInvoice(previewInvoice)
+                  previewInvoice && handlePrintOrShare(previewInvoice, 'bluetooth', paperSize)
                 }
               />
               <Button
@@ -1450,6 +1609,130 @@ export default function InvoicesScreen() {
                 style={{ flex: 0.6 }}
                 onPress={() => previewInvoice && handlePrintOrShare(previewInvoice, 'share', paperSize)}
               />
+            </View>
+          </View>
+        </View>
+      </Modal>
+
+      {/* Print Options Modal (Bluetooth POS + System Print + PDF) */}
+      <Modal
+        visible={!!printOptionsTarget}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setPrintOptionsTarget(null)}
+      >
+        <View style={styles.modalBackdrop}>
+          <View style={styles.printOptionsCard}>
+            <View style={styles.modalHeader}>
+              <View style={{ flex: 1 }}>
+                <Text style={styles.modalTitle}>
+                  {printOptionsTarget?.mode === 'batch'
+                    ? `Print ${printOptionsTarget.invoices.length} Invoices`
+                    : `Print #${printOptionsTarget?.invoice.invoiceNumber}`}
+                </Text>
+                <Text style={styles.printOptionsSub}>
+                  Choose System Print (same as web) or direct Bluetooth POS
+                </Text>
+              </View>
+              <TouchableOpacity onPress={() => setPrintOptionsTarget(null)}>
+                <Ionicons name="close" size={24} color={colors.dsOnSurface} />
+              </TouchableOpacity>
+            </View>
+
+            {/* Paper Size Selector */}
+            <View style={styles.paperSelectorRow}>
+              <Text style={styles.paperSelectorLabel}>Roll Size:</Text>
+              {(['58mm', '80mm'] as PaperSize[]).map((sizeOption) => (
+                <TouchableOpacity
+                  key={sizeOption}
+                  style={[styles.paperChip, paperSize === sizeOption && styles.paperChipActive]}
+                  onPress={() => {
+                    setPaperSize(sizeOption);
+                    setSavedPaperSize(sizeOption).catch(() => {});
+                  }}
+                >
+                  <Text
+                    style={[
+                      styles.paperChipText,
+                      paperSize === sizeOption && styles.paperChipTextActive,
+                    ]}
+                  >
+                    {sizeOption}
+                  </Text>
+                </TouchableOpacity>
+              ))}
+            </View>
+
+            <View style={styles.printOptionList}>
+              <TouchableOpacity
+                style={[styles.printOptionBtn, styles.printOptionPrimary]}
+                onPress={() => {
+                  const target = printOptionsTarget;
+                  setPrintOptionsTarget(null);
+                  if (!target) return;
+                  if (target.mode === 'single') {
+                    handlePrintOrShare(target.invoice, 'system', paperSize);
+                  } else {
+                    executeBatchPrint(target.invoices, 'system', paperSize);
+                  }
+                }}
+              >
+                <Ionicons name="print-outline" size={22} color={colors.white} />
+                <View style={{ flex: 1 }}>
+                  <Text style={styles.printOptionPrimaryTitle}>
+                    System Print (Printer / PDF)
+                  </Text>
+                  <Text style={styles.printOptionPrimarySub}>
+                    Android print dialog with {paperSize} thermal layout
+                  </Text>
+                </View>
+              </TouchableOpacity>
+
+              <TouchableOpacity
+                style={styles.printOptionBtn}
+                onPress={() => {
+                  const target = printOptionsTarget;
+                  setPrintOptionsTarget(null);
+                  if (!target) return;
+                  if (target.mode === 'single') {
+                    handlePrintOrShare(target.invoice, 'bluetooth', paperSize);
+                  } else {
+                    executeBatchPrint(target.invoices, 'bluetooth', paperSize);
+                  }
+                }}
+              >
+                <Ionicons name="bluetooth-outline" size={22} color={colors.dsPrimary} />
+                <View style={{ flex: 1 }}>
+                  <Text style={styles.printOptionTitle}>Bluetooth POS Printer</Text>
+                  <Text style={styles.printOptionSub}>
+                    {savedPrinterName
+                      ? `Direct print to ${savedPrinterName}`
+                      : 'Direct ESC/POS print to paired Bluetooth printer'}
+                  </Text>
+                </View>
+              </TouchableOpacity>
+
+              <TouchableOpacity
+                style={styles.printOptionBtn}
+                onPress={() => {
+                  const target = printOptionsTarget;
+                  setPrintOptionsTarget(null);
+                  if (!target) return;
+                  if (target.mode === 'single') {
+                    handlePrintOrShare(target.invoice, 'share', paperSize);
+                  } else {
+                    executeBatchPrint(target.invoices, 'share', paperSize);
+                  }
+                }}
+              >
+                <Ionicons name="share-social-outline" size={22} color={colors.dsOnSurface} />
+                <View style={{ flex: 1 }}>
+                  <Text style={styles.printOptionTitle}>Export / Share PDF</Text>
+                  <Text style={styles.printOptionSub}>
+                    Save or share {printOptionsTarget?.mode === 'batch' ? 'combined PDF' : 'receipt PDF'}
+                  </Text>
+                </View>
+              </TouchableOpacity>
             </View>
           </View>
         </View>
@@ -2226,5 +2509,82 @@ const styles = StyleSheet.create({
     color: colors.dsOutline,
     marginTop: 6,
     textAlign: 'center',
+  },
+  paginationFooter: {
+    alignItems: 'center',
+    paddingVertical: spacing.md,
+    marginBottom: spacing.sm,
+  },
+  paginationInfo: {
+    fontFamily: 'Inter-Regular',
+    fontSize: fontSizes.xs,
+    color: colors.dsOutline,
+  },
+  loadMoreBtn: {
+    marginTop: spacing.xs,
+    paddingHorizontal: spacing.lg,
+    paddingVertical: spacing.xs + 2,
+    borderRadius: radii.full,
+    borderWidth: 1,
+    borderColor: colors.dsPrimary,
+    backgroundColor: '#E0F2FE',
+  },
+  loadMoreBtnText: {
+    fontFamily: 'Inter-SemiBold',
+    fontSize: fontSizes.sm,
+    color: colors.dsPrimary,
+  },
+  printOptionsCard: {
+    backgroundColor: colors.white,
+    borderRadius: radii.xl,
+    padding: spacing.lg,
+    width: '100%',
+    maxWidth: 420,
+    gap: spacing.md,
+  },
+  printOptionsSub: {
+    fontFamily: 'Inter-Regular',
+    fontSize: fontSizes.xs,
+    color: colors.dsOutline,
+    marginTop: 2,
+  },
+  printOptionList: {
+    gap: spacing.sm,
+  },
+  printOptionBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.md,
+    padding: spacing.md,
+    borderRadius: radii.lg,
+    borderWidth: 1,
+    borderColor: colors.dsOutlineVariant,
+    backgroundColor: colors.dsSurfaceContainerLowest,
+  },
+  printOptionPrimary: {
+    backgroundColor: colors.dsPrimary,
+    borderColor: colors.dsPrimary,
+  },
+  printOptionPrimaryTitle: {
+    fontFamily: 'Manrope-Bold',
+    fontSize: fontSizes.sm,
+    color: colors.white,
+  },
+  printOptionPrimarySub: {
+    fontFamily: 'Inter-Regular',
+    fontSize: fontSizes.xs,
+    color: 'rgba(255,255,255,0.85)',
+    marginTop: 2,
+  },
+  printOptionTitle: {
+    fontFamily: 'Manrope-Bold',
+    fontSize: fontSizes.sm,
+    color: colors.dsOnSurface,
+  },
+  printOptionSub: {
+    fontFamily: 'Inter-Regular',
+    fontSize: fontSizes.xs,
+    color: colors.dsOutline,
+    marginTop: 2,
   },
 });

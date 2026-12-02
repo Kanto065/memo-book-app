@@ -294,8 +294,8 @@ export async function printReceiptBluetooth(
   if (data.discount && data.discount > 0) {
     nodes.push(text(`Discount: -Tk ${data.discount.toFixed(2)}`, { align: 'right' }));
   }
-  if (data.deliveryCharge !== undefined && data.deliveryCharge > 0) {
-    const delText = data.isDeliveryPaid ? 'PAID' : `+Tk ${data.deliveryCharge.toFixed(2)}`;
+  if ((data.deliveryCharge !== undefined && data.deliveryCharge > 0) || data.isDeliveryPaid) {
+    const delText = data.isDeliveryPaid ? 'PAID' : `+Tk ${(data.deliveryCharge ?? 0).toFixed(2)}`;
     nodes.push(text(`Delivery: ${delText}`, { align: 'right' }));
   }
   if (data.advanceAmount && data.advanceAmount > 0) {
