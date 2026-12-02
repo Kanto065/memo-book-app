@@ -352,7 +352,7 @@ class _SubsTabState extends State<SubsTab> {
                           ]),
                           Text('${s['userId']?['email'] ?? ''}', style: const TextStyle(color: kOutline, fontSize: 12)),
                           Text('${s['planId']?['name'] ?? ''} · ${_d(s['startDate'])} → ${_d(s['endDate'])}', style: const TextStyle(fontSize: 12)),
-                          if (s['rejectionReason'] != null) Text('Reason: ${s['rejectionReason']}', style: const TextStyle(color: kError, fontSize: 12)),
+                          if ('${s['rejectionReason'] ?? ''}'.isNotEmpty) Text('Reason: ${s['rejectionReason']}', style: const TextStyle(color: kError, fontSize: 12)),
                           if (s['status'] == 'active') Align(alignment: Alignment.centerRight, child: TextButton(onPressed: () => revoke(s), child: const Text('Revoke Access', style: TextStyle(color: kError)))),
                         ]),
                       ),
